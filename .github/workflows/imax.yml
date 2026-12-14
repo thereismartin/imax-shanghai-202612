@@ -90,7 +90,7 @@ jobs:
       - name: 筛选新增场次并发送微信
         if: steps.window.outputs.active == 'true'
         env:
-          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
           TEST_PUSH: ${{ inputs.test }}
         run: |
           node <<'JS'
@@ -104,16 +104,23 @@ jobs:
             const report=all.join('\n')||'暂无未来 IMAX 场次'
             console.log(report)
             fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,'### 复仇者联盟5 · 上海寰映大融城\n\n'+report.split('\n').join('  \n')+'\n\n新增 '+added.length+' 场\n')
-            const token=process.env.PUSHPLUS_TOKEN?.trim()
-            if(!token){console.log('::warning::未设置 PUSHPLUS_TOKEN，已查排片，微信待连接');return}
+            const token=process.env.SERVERCHAN_SENDKEY?.trim()
+            if(!token){console.log('::warning::未设置 SERVERCHAN_SENDKEY，已查排片，微信待连接');return}
             if(!first&&!added.length&&process.env.TEST_PUSH!=='true')return
             if(Date.now()>=Date.parse('2026-12-28T00:00:00+08:00'))return
-            const title=added.length?'复联5 IMAX 新增 '+added.length+' 场':'复联5 IMAX 排片监控已连接'
-            const content=['上海寰映影城（大融城激光 IMAX 店）','《复仇者联盟5》 · 北京时间',added.length?'新增场次\n'+added.join('\n'):'',first||!added.length?'当前排片\n'+report:'','余票以购票平台为准。',process.env.SOURCE].filter(Boolean).join('\n\n')
-            const res=await fetch('https://www.pushplus.plus/send',{method:'POST',redirect:'error',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(20000),body:JSON.stringify({token,title,content,template:'txt',channel:'wechat'})})
-            if(!res.ok)throw Error('PushPlus HTTP '+res.status)
+            if(!/^SCT[0-9A-Za-z_-]+$/.test(token))throw Error('请填写 Server酱 Turbo 的 SCT 开头的 SendKey')
+            const today=new Date(Date.now()+8*3600000).toISOString().slice(0,10)
+            const quota=fs.existsSync('quota.json')?JSON.parse(fs.readFileSync('quota.json','utf8')):{}
+            const sent=quota.date===today?quota.sent:0
+            if(sent>=5){console.log('::warning::今日已推送 5 次，未通知的新场次明天再检查');return}
+            const title=added.length?'复联5 IMAX 加场 '+added[0].slice(5,16)+(added.length>1?' 等'+added.length+'场':''):'复联5 IMAX 监控已连接'
+            const desp=['上海寰映影城（大融城激光 IMAX 店）','《复仇者联盟5》 · 北京时间',added.length?'新增场次\n\n'+added.join('\n\n'):'',first||!added.length?'当前排片\n\n'+report.split('\n').join('\n\n'):'','[点击查看排片]('+process.env.SOURCE+')，余票以购票平台为准。'].filter(Boolean).join('\n\n')
+            const res=await fetch('https://sctapi.ftqq.com/'+token+'.send',{method:'POST',redirect:'error',signal:AbortSignal.timeout(20000),body:new URLSearchParams({title,desp})})
+            if(!res.ok)throw Error('Server酱 HTTP '+res.status)
             const result=await res.json()
-            if(Number(result.code)!==200)throw Error('PushPlus 错误码 '+Number(result.code))
+            if(result.code!==0 && result.code!=='0')throw Error('Server酱 错误码 '+Number(result.code))
+            if(result.data?.errno!=null && Number(result.data.errno)!==0)throw Error('微信推送接口返回错误')
+            fs.writeFileSync('quota.json',JSON.stringify({date:today,sent:sent+1})+'\n')
             console.log('推送已受理，实际送达请查看微信')
             fs.writeFileSync('seen.json',JSON.stringify([...new Set([...seen,...all])].sort(),null,2)+'\n')
           }
@@ -124,10 +131,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [[ -f seen.json ]]; then
-            git add -- seen.json
+          if [[ -f seen.json && -f quota.json ]]; then
+            git add -- seen.json quota.json
             if ! git diff --cached --quiet; then
-              git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m '更新已通知场次' -- seen.json
+              git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m '更新已通知场次' -- seen.json quota.json
               gh auth setup-git
               git push origin HEAD:main
             fi
