@@ -3,13 +3,8 @@ on:
   push:
     paths: ['.github/workflows/imax.yml']
   schedule:
-    - cron: '7,17,27,37,47,57 * 14-27 12 *'
+    - cron: '*/5 * 14-27 12 *'
   workflow_dispatch:
-    inputs:
-      test:
-        description: '发送一次当前 IMAX 排片'
-        type: boolean
-        default: true
 permissions:
   contents: write
 concurrency:
@@ -89,53 +84,76 @@ jobs:
           node listing.cjs || { sleep 15; node listing.cjs; }
       - name: 筛选新增场次并发送微信
         if: steps.window.outputs.active == 'true'
+        id: notify
         env:
           SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
-          TEST_PUSH: ${{ inputs.test }}
+          SERVERCHAN_SENDKEY_2: ${{ secrets.SERVERCHAN_SENDKEY_2 }}
         run: |
           node <<'JS'
           const fs=require('node:fs')
-          async function notify(){
-            const all=JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP+'/shows.json','utf8'))
-            const baseline=['26 01:30','26 08:30','26 11:20','27 08:30','27 11:20'].map(t=>'2026-12-'+t+' 1号厅 IMAX2D')
-            const first=!fs.existsSync('seen.json')
-            const seen=new Set(first?baseline:JSON.parse(fs.readFileSync('seen.json','utf8')))
+          async function deliver(token,index,all,baseline,report){
+            const seenFile=index===1?'seen.json':'seen2.json'
+            const quotaFile=index===1?'quota.json':'quota2.json'
+            const read=(file,fallback)=>fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):fallback
+            const seen=new Set(read(seenFile,baseline))
             const added=all.filter(k=>!seen.has(k))
-            const report=all.join('\n')||'暂无未来 IMAX 场次'
-            console.log(report)
-            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,'### 复仇者联盟5 · 上海寰映大融城\n\n'+report.split('\n').join('  \n')+'\n\n新增 '+added.length+' 场\n')
-            const token=process.env.SERVERCHAN_SENDKEY?.trim()
-            if(!token){console.log('::warning::未设置 SERVERCHAN_SENDKEY，已查排片，微信待连接');return}
-            if(!first&&!added.length&&process.env.TEST_PUSH!=='true')return
-            if(Date.now()>=Date.parse('2026-12-28T00:00:00+08:00'))return
-            if(!/^SCT[0-9A-Za-z_-]+$/.test(token))throw Error('请填写 Server酱 Turbo 的 SCT 开头的 SendKey')
-            const today=new Date(Date.now()+8*3600000).toISOString().slice(0,10)
-            const quota=fs.existsSync('quota.json')?JSON.parse(fs.readFileSync('quota.json','utf8')):{}
-            const sent=quota.date===today?quota.sent:0
-            if(sent>=5){console.log('::warning::今日已推送 5 次，未通知的新场次明天再检查');return}
-            const title=added.length?'复联5 IMAX 加场 '+added[0].slice(5,16)+(added.length>1?' 等'+added.length+'场':''):'复联5 IMAX 监控已连接'
-            const desp=['上海寰映影城（大融城激光 IMAX 店）','《复仇者联盟5》 · 北京时间',added.length?'新增场次\n\n'+added.join('\n\n'):'',first||!added.length?'当前排片\n\n'+report.split('\n').join('\n\n'):'','[点击查看排片]('+process.env.SOURCE+')，余票以购票平台为准。'].filter(Boolean).join('\n\n')
+            const now=new Date(Date.now()+8*3600000)
+            const today=now.toISOString().slice(0,10)
+            const saved=read(quotaFile,{})
+            const quota=saved.date===today?saved:{date:today,sent:0,slots:[]}
+            const log=msg=>{console.log('接收方 '+index+' · '+msg);fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,'\n接收方 '+index+' · '+msg+'\n')}
+            if(!token){log('未配置');return}
+            if(!/^SCT[0-9A-Za-z_-]+$/.test(token))throw Error('请使用 SCT 开头的 SendKey')
+            if(today>'2026-12-27')return
+            const test=today==='2026-12-14'
+            if(test&&quota.sent>=1){log('今日已测试，不重复发送');return}
+            if(quota.sent>=5){log('今日额度已用完，次日重查');return}
+            const hour=now.getUTCHours()
+            const slots=quota.slots||[]
+            const due=!test&&[11,15,19].includes(hour)&&!slots.includes(hour)
+            if(!test&&!due&&!added.length){log('无新增，不推送');return}
+            const title=added.length?'复联5 IMAX 加场 '+added[0].slice(5,16)+(added.length>1?' 等'+added.length+'场':''):test?'复联5 IMAX 推送测试':'复联5 IMAX '+hour+'点排片 · '+all.length+'场'
+            const desp=['上海寰映影城（大融城激光 IMAX 店）','《复仇者联盟5》 · 北京时间',added.length?'新增场次\n\n'+added.join('\n\n'):'',test||due||!added.length?'当前排片\n\n'+report.split('\n').join('\n\n'):'','[查看排片]('+process.env.SOURCE+')，余票以购票平台为准。'].filter(Boolean).join('\n\n')
             const res=await fetch('https://sctapi.ftqq.com/'+token+'.send',{method:'POST',redirect:'error',signal:AbortSignal.timeout(20000),body:new URLSearchParams({title,desp})})
             if(!res.ok)throw Error('Server酱 HTTP '+res.status)
             const result=await res.json()
             if(result.code!==0 && result.code!=='0')throw Error('Server酱 错误码 '+Number(result.code))
             if(result.data?.errno!=null && Number(result.data.errno)!==0)throw Error('微信推送接口返回错误')
-            fs.writeFileSync('quota.json',JSON.stringify({date:today,sent:sent+1})+'\n')
-            console.log('推送已受理，实际送达请查看微信')
-            fs.writeFileSync('seen.json',JSON.stringify([...new Set([...seen,...all])].sort(),null,2)+'\n')
+            if(due)slots.push(hour)
+            fs.writeFileSync(quotaFile,JSON.stringify({date:today,sent:quota.sent+1,slots})+'\n')
+            fs.writeFileSync(seenFile,JSON.stringify([...new Set([...seen,...all])].sort(),null,2)+'\n')
+            log('推送已受理，今日已用 '+(quota.sent+1)+' 条')
           }
-          notify().catch(e=>{console.error(e.message);process.exitCode=1})
+          async function notify(){
+            const all=JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP+'/shows.json','utf8'))
+            const baseline=['26 01:30','26 08:30','26 11:20','27 08:30','27 11:20'].map(t=>'2026-12-'+t+' 1号厅 IMAX2D')
+            const report=all.join('\n')||'暂无未来 IMAX 场次'
+            console.log(report)
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,'### 复仇者联盟5 · 上海寰映大融城\n\n'+report.split('\n').join('  \n')+'\n')
+            const primary=(process.env.SERVERCHAN_SENDKEY||'').trim().split(/[\s,，;；]+/)
+            const keys=[primary[0],process.env.SERVERCHAN_SENDKEY_2?.trim()||primary[1]]
+            if(keys[0]&&keys[0]===keys[1])keys[1]=null
+            const results=await Promise.allSettled(keys.map((k,i)=>deliver(k,i+1,all,baseline,report)))
+            for(const [i,result] of results.entries())if(result.status==='rejected'){
+              console.log('::warning::接收方 '+(i+1)+' 推送失败，检查 SendKey 及可用额度。')
+              fs.appendFileSync(process.env.GITHUB_OUTPUT,'failed=true\n')
+            }
+          }
+          notify().catch(e=>{console.error('通知处理异常');process.exitCode=1})
           JS
       - name: 保存已通知场次
         if: steps.window.outputs.active == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [[ -f seen.json && -f quota.json ]]; then
-            git add -- seen.json quota.json
-            if ! git diff --cached --quiet; then
-              git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m '更新已通知场次' -- seen.json quota.json
-              gh auth setup-git
-              git push origin HEAD:main
-            fi
+          for file in seen.json quota.json seen2.json quota2.json; do
+            if [[ -f "$file" ]]; then git add -- "$file"; fi
+          done
+          if ! git diff --cached --quiet; then
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m '更新已通知场次'
+            gh auth setup-git
+            git push origin HEAD:main
           fi
+      - name: 检查推送结果
+        if: steps.notify.outputs.failed == 'true'
+        run: exit 1
