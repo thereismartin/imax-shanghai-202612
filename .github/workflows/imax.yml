@@ -3,7 +3,8 @@ on:
   push:
     paths: ['.github/workflows/imax.yml']
   schedule:
-    - cron: '*/5 * 14-27 12 *'
+    - cron: '2-59/5 * 14-27 12 *'
+    - cron: '0 3,7,11 14-27 12 *'
   workflow_dispatch:
 permissions:
   contents: write
@@ -105,15 +106,13 @@ jobs:
             if(!token){log('未配置');return}
             if(!/^SCT[0-9A-Za-z_-]+$/.test(token))throw Error('请使用 SCT 开头的 SendKey')
             if(today>'2026-12-27')return
-            const test=today==='2026-12-14'
-            if(test&&quota.sent>=1){log('今日已测试，不重复发送');return}
             if(quota.sent>=5){log('今日额度已用完，次日重查');return}
-            const hour=now.getUTCHours()
+            const hour=[19,15,11].find(h=>h<=now.getUTCHours() && (today!=='2026-12-14'||h===19))
             const slots=quota.slots||[]
-            const due=!test&&[11,15,19].includes(hour)&&!slots.includes(hour)
-            if(!test&&!due&&!added.length){log('无新增，不推送');return}
-            const title=added.length?'复联5 IMAX 加场 '+added[0].slice(5,16)+(added.length>1?' 等'+added.length+'场':''):test?'复联5 IMAX 推送测试':'复联5 IMAX '+hour+'点排片 · '+all.length+'场'
-            const desp=['上海寰映影城（大融城激光 IMAX 店）','《复仇者联盟5》 · 北京时间',added.length?'新增场次\n\n'+added.join('\n\n'):'',test||due||!added.length?'当前排片\n\n'+report.split('\n').join('\n\n'):'','[查看排片]('+process.env.SOURCE+')，余票以购票平台为准。'].filter(Boolean).join('\n\n')
+            const due=hour!==undefined&&!slots.includes(hour)
+            if(!due&&!added.length){log('无新增，不推送');return}
+            const title=added.length?'复联5 IMAX 加场 '+added[0].slice(5,16)+(added.length>1?' 等'+added.length+'场':''):'复联5 IMAX '+hour+'点排片 · '+all.length+'场'
+            const desp=['上海寰映影城（大融城激光 IMAX 店）','《复仇者联盟5》 · 北京时间',added.length?'新增场次\n\n'+added.join('\n\n'):'',due||!added.length?'当前排片\n\n'+report.split('\n').join('\n\n'):'','[查看排片]('+process.env.SOURCE+')，余票以购票平台为准。'].filter(Boolean).join('\n\n')
             const res=await fetch('https://sctapi.ftqq.com/'+token+'.send',{method:'POST',redirect:'error',signal:AbortSignal.timeout(20000),body:new URLSearchParams({title,desp})})
             if(!res.ok)throw Error('Server酱 HTTP '+res.status)
             const result=await res.json()
