@@ -1,0 +1,134 @@
+name: IMAX Shanghai
+on:
+  push:
+    paths: ['.github/workflows/imax.yml']
+  schedule:
+    - cron: '7,17,27,37,47,57 * 14-27 12 *'
+  workflow_dispatch:
+    inputs:
+      test:
+        description: '发送一次当前 IMAX 排片'
+        type: boolean
+        default: true
+permissions:
+  contents: write
+concurrency:
+  group: imax-shanghai-202612
+  cancel-in-progress: false
+jobs:
+  watch:
+    if: github.repository == 'thereismartin/imax-shanghai-202612' && github.ref == 'refs/heads/main' && !github.event.repository.private
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    env:
+      TZ: Asia/Shanghai
+      SOURCE: https://h5.imanm.com/openmovie/cinamermoviedetails/25925/226621
+    steps:
+      - name: 检查北京时间
+        id: window
+        run: |
+          if [[ $(date +%Y%m%d) -ge 20261214 && $(date +%Y%m%d) -le 20261227 ]]; then
+            echo 'active=true' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.window.outputs.active == 'true'
+        with:
+          ref: main
+          persist-credentials: false
+      - name: 核对影片和场次
+        if: steps.window.outputs.active == 'true'
+        run: |
+          cd "$RUNNER_TEMP"
+          npm install --no-audit --no-fund --ignore-scripts --no-save playwright-core@1.56.1
+          cat > listing.cjs <<'JS'
+          const {chromium}=require('playwright-core')
+          const fs=require('node:fs')
+          async function run(){
+            const browser=await chromium.launch({channel:'chrome',headless:true})
+            try {
+              const page=await browser.newPage({timezoneId:'Asia/Shanghai',locale:'zh-CN'})
+              await page.goto(process.env.SOURCE,{waitUntil:'domcontentloaded',timeout:45000})
+              const rows=page.locator('.cinamerplaysforday .cinamer-details-playshow')
+              await rows.first().waitFor({state:'attached'})
+              if(!(await page.title()).match(/寰映影城.*大融城/) || !(await page.locator('.cinamer-details-movie-name').innerText()).trim().startsWith('复仇者联盟5')) throw Error('影院或影片不符')
+              const shows=new Set()
+              for(const day of ['2026-12-26','2026-12-27']){
+                const midnight=Date.parse(day+'T00:00:00+08:00')
+                if(Date.now()>=midnight+86400000)continue
+                const tab=page.locator('.date-tab[tamp="'+midnight/1000+'"]')
+                if(await tab.count()!==1)throw Error(day+' 日期缺失')
+                if(!(await tab.getAttribute('class')).includes('movie-date-active')){
+                  const response=page.waitForResponse(r=>r.url().includes('/ajax/cinamershow') && r.request().method()==='POST')
+                  await tab.evaluate(el=>el.click())
+                  if(!(await response).ok())throw Error(day+' 日期加载失败')
+                  await rows.first().waitFor({state:'attached'})
+                }
+                if(!(await tab.getAttribute('class')).includes('movie-date-active'))throw Error('日期切换失败')
+                const data=await rows.evaluateAll(list=>list.map(row=>{
+                  const get=s=>row.querySelector(s)?.textContent.trim()
+                  const encoded=row.closest('a')?.getAttribute('onclick')?.match(/openMovieChannel\('([^']+)'/)
+                  const meta=encoded?JSON.parse(decodeURIComponent(encoded[1])):null
+                  return {time:get('.cinamer-details-playshow-time h4'),type:get('.cinamer-details-playshow-type h4'),hall:get('.cinamer-details-playshow-type h5'),meta}
+                }))
+                if(!data.length)throw Error(day+' 排片为空')
+                for(const {time,type,hall,meta} of data){
+                  const start=Date.parse(day+'T'+time+':00+08:00')
+                  if(!/^\d\d:\d\d$/.test(time)||!start||!type||!hall)throw Error('排片格式改变')
+                  if(meta && (String(meta.cinemanid)!=='25925'||String(meta.movieid)!=='226621'||Number(meta.playid)*1000!==start))throw Error(day+' 场次信息不符')
+                  if(start<=Date.now()||!/IMAX/i.test(type+' '+hall))continue
+                  const screen=hall.match(/(\d+)号/)?.[1]
+                  if(!screen)throw Error('未识别厅号')
+                  shows.add([day,time,screen+'号厅','IMAX'+(type.toUpperCase().match(/[23]D/)?.[0]||'')].join(' '))
+                }
+              }
+              fs.writeFileSync('shows.json',JSON.stringify([...shows].sort()))
+            }finally{await browser.close()}
+          }
+          run().catch(e=>{console.error(e.message);process.exitCode=1})
+          JS
+          node listing.cjs || { sleep 15; node listing.cjs; }
+      - name: 筛选新增场次并发送微信
+        if: steps.window.outputs.active == 'true'
+        env:
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          TEST_PUSH: ${{ inputs.test }}
+        run: |
+          node <<'JS'
+          const fs=require('node:fs')
+          async function notify(){
+            const all=JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP+'/shows.json','utf8'))
+            const baseline=['26 01:30','26 08:30','26 11:20','27 08:30','27 11:20'].map(t=>'2026-12-'+t+' 1号厅 IMAX2D')
+            const first=!fs.existsSync('seen.json')
+            const seen=new Set(first?baseline:JSON.parse(fs.readFileSync('seen.json','utf8')))
+            const added=all.filter(k=>!seen.has(k))
+            const report=all.join('\n')||'暂无未来 IMAX 场次'
+            console.log(report)
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,'### 复仇者联盟5 · 上海寰映大融城\n\n'+report.split('\n').join('  \n')+'\n\n新增 '+added.length+' 场\n')
+            const token=process.env.PUSHPLUS_TOKEN?.trim()
+            if(!token){console.log('::warning::未设置 PUSHPLUS_TOKEN，已查排片，微信待连接');return}
+            if(!first&&!added.length&&process.env.TEST_PUSH!=='true')return
+            if(Date.now()>=Date.parse('2026-12-28T00:00:00+08:00'))return
+            const title=added.length?'复联5 IMAX 新增 '+added.length+' 场':'复联5 IMAX 排片监控已连接'
+            const content=['上海寰映影城（大融城激光 IMAX 店）','《复仇者联盟5》 · 北京时间',added.length?'新增场次\n'+added.join('\n'):'',first||!added.length?'当前排片\n'+report:'','余票以购票平台为准。',process.env.SOURCE].filter(Boolean).join('\n\n')
+            const res=await fetch('https://www.pushplus.plus/send',{method:'POST',redirect:'error',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(20000),body:JSON.stringify({token,title,content,template:'txt',channel:'wechat'})})
+            if(!res.ok)throw Error('PushPlus HTTP '+res.status)
+            const result=await res.json()
+            if(Number(result.code)!==200)throw Error('PushPlus 错误码 '+Number(result.code))
+            console.log('推送已受理，实际送达请查看微信')
+            fs.writeFileSync('seen.json',JSON.stringify([...new Set([...seen,...all])].sort(),null,2)+'\n')
+          }
+          notify().catch(e=>{console.error(e.message);process.exitCode=1})
+          JS
+      - name: 保存已通知场次
+        if: steps.window.outputs.active == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ -f seen.json ]]; then
+            git add -- seen.json
+            if ! git diff --cached --quiet; then
+              git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m '更新已通知场次' -- seen.json
+              gh auth setup-git
+              git push origin HEAD:main
+            fi
+          fi
